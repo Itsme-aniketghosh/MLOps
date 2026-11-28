@@ -1,38 +1,37 @@
-from locust import HttpUser, TaskSet, task, between
+"""Locust load test: floods the Overthinker API with intrusive thoughts.
 
-class UserBehavior(TaskSet):
-    """
-    A class representing the behavior of a user for load testing.
+Web UI:   locust -f load_test.py --host http://<EXTERNAL-IP>
+Headless: locust -f load_test.py --host http://<EXTERNAL-IP> --headless -u 100 -r 10 -t 6m
+"""
+import random
 
-    Methods:
-    --------
-    get():
-        Sends a GET request to the root endpoint ("/") and evaluates the response.
-        Marks the request as a failure if the status code is not 200, including
-        the status code and response text in the failure message. Otherwise, marks
-        the request as a success.
-    """
-    @task
-    def get(self):
-        with self.client.get("/", catch_response=True) as resp:
-            if resp.status_code != 200:
-                resp.failure(f"Failed! Status code: {resp.status_code}, Response: {resp.text}")
-            else:
-                resp.success()
+from locust import HttpUser, between, task
 
-class WebsiteUser(HttpUser):
-    """
-    WebsiteUser class simulates a user interacting with a web application for load testing purposes.
+THOUGHTS = [
+    "did I leave the stove on",
+    "was that wave meant for me",
+    "why did they reply 'k'",
+    "do my coworkers actually like me",
+    "is my code secretly bad",
+    "did I lock the door",
+    "should I have said 'you too' to the waiter",
+    "what if the HPA doesn't scale",
+]
 
-    Attributes:
-        tasks (list): A list of tasks (user behaviors) that the simulated user will perform.
-        wait_time (function): A function that defines the wait time between tasks, in this case, between 1 and 2 seconds.
-        host (str): The base URL of the web application being tested.
-    """
-    tasks = [UserBehavior]
+
+class Overthinker(HttpUser):
     wait_time = between(1, 2)
-    host = "http://34.44.132.161"  # Set this to the correct URL where your FastAPI app is running
 
-if __name__ == "__main__":
-    import os
-    os.system("locust -f load_test.py")
+    def on_start(self):
+        # The LoadBalancer picks a pod per TCP connection, so reused keep-alive connections
+        # stay glued to whichever pods existed at the start and new pods get nothing
+        self.client.headers["Connection"] = "close"
+
+    @task(10)
+    def overthink(self):
+        params = {"thought": random.choice(THOUGHTS), "anxiety": random.randint(1, 10)}
+        self.client.get("/overthink", params=params, name="/overthink")
+
+    @task(1)
+    def root(self):
+        self.client.get("/")
