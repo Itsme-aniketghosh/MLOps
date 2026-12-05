@@ -1,180 +1,124 @@
+# Advanced Kubeflow Lab: The Loan Shark's Data Detective
 
-# Advanced Kubeflow Lab: Credit Risk Classification Pipeline
----
-In this lab we will create a pipeline on Kubeflow for credit risk classification. Using the **Credit Risk Dataset** as input.
-- Data loading and augmentation
-- Data preprocessing
-- Model training with **XGBoost**
-- Model conversion for optimized inference
-- Model evaluation and metric logging
-- Visualization of the ROC curve
+A Kubeflow pipeline that predicts who will default on a loan. Before training, a detective step goes through the applicants and finds the ones who can't exist. After training, it puts the riskiest real applicants on a Wall of Shame.
 
-## Dataset and Model Details
-
-### Input Dataset: Credit Risk Dataset
-The pipeline uses a **Credit Risk Dataset**, which contains information on loan applicants, including demographic details, financial attributes, and loan details. The dataset includes columns such as:
-- `person_age`: Age of the loan applicant.
-- `person_income`: Income level of the loan applicant.
-- `person_home_ownership`: Type of home ownership.
-- `loan_intent`: The purpose of the loan.
-- `loan_grade`: A grading metric for the loan.
-- `loan_amnt`: The amount requested for the loan.
-- `loan_int_rate`: The interest rate of the loan.
-- `loan_status`: Target variable indicating whether the applicant defaulted (1) or not (0).
-
-### Model: XGBoost Classifier
-The primary model used in this pipeline is **XGBoost**, a popular gradient-boosting algorithm. It is known for its efficiency and performance in structured/tabular data tasks. XGBoost parameters are customized in this pipeline to optimize for binary classification, specifically predicting the likelihood of loan default. After training, the model is converted to **daal4py**, an inference-optimized format, to speed up predictions.
-
-## Pipeline Components
-
-### 1. `load_data` Component
-
-**Purpose**: Downloads a dataset from a specified URL, augments it with synthetic data, and saves it as an output artifact.
-
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["numpy", "pandas", "loguru"])
-def load_data(data_url: str, data_size: int, credit_risk_dataset: Output[Dataset]):
+```
+Age 144, earns $6,000,000, wants $5,000 for 'personal reasons'. At that income, you are the bank.
+Age 22 with 123 years of work experience. Started working 101 years before being born.
 ```
 
-- **Parameters**:
-  - `data_url`: URL where the dataset is hosted.
-  - `data_size`: Desired size.
+Both of those are real rows in the lab's `credit_risk_dataset.csv`. The original pipeline trained on them without noticing.
 
-This component:
-1. Downloads a credit risk dataset.
-2. Expands the dataset with synthetic data by duplicating and perturbing columns.
-3. Saves the modified dataset as `credit_risk_dataset` for downstream components.
+## Changes from the original lab
 
+| Original | This version |
+|----------|--------------|
+| 7 steps: load, split, preprocess, train XGBoost, convert to daal4py, evaluate, ROC curve | Two new steps: `data_detective` (before the split) and `wall_of_shame` (after inference) |
+| Trains on every row | `drop_junk` parameter: `true` drops the impossible rows before training, `false` keeps them, so you can compare the two |
+| `load_data` always adds synthetic rows | `data_size=0` (the new default) skips that and uses the real 32,581 rows. The impossible rows are only interesting if they're real |
+| Installs `daal4py` from PyPI | That package stopped at 2024.7 and breaks with current scikit-learn (`No module named 'sklearn.utils._joblib'`). daal4py now ships inside `scikit-learn-intelex` |
+| `d4p.get_gbt_model_from_xgboost(...)` | Removed from daal4py. `d4p.mb.convert_model(clf)` replaces it, and the inference step calls `predict_proba` on the result. I checked it against plain XGBoost in a pod: the probabilities match to within 3e-8 |
+| "Upload the data to a bucket and make it public" | The CSV is already public in this repo, so `data_url` points at its raw GitHub URL |
+| Full Kubeflow platform | Kubeflow Pipelines on its own (standalone install, 2.18.3). This lab only needs Pipelines, and it fits on two nodes |
 
-### 2. `create_train_test_set` Component
+## The two new steps
 
-**Purpose**: Splits the dataset into training (75%) and test (25%) sets.
+### `data_detective`
 
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["pandas", "scikit-learn", "loguru"])
-def create_train_test_set(data: Input[Dataset], x_train_data: Output[Dataset], y_train_data: Output[Dataset], x_test_data: Output[Dataset], y_test_data: Output[Dataset]):
+It flags four kinds of impossible row:
+
+| Rule | Check | Found |
+|------|-------|------:|
+| Older than 100 | `person_age > 100` | 5 |
+| Worked longer than they've been alive | `person_emp_length > person_age - 14` | 2 |
+| The math doesn't add up | `loan_amnt / person_income` is more than 0.05 away from the row's own `loan_percent_income` | 68 |
+| Clones | exact duplicate rows | 165 |
+
+That's 240 rows (0.74%) in total. Applicants earning $1M or more get roasted in a "Suspicious but legal" section but stay in the data, because being rich isn't impossible.
+
+It writes a Markdown **case file** that shows up in the Kubeflow UI, logs `rows_inspected`, `rows_flagged` and `rows_to_training` as metrics, and passes the cleaned (or untouched) data on to the split.
+
+### `wall_of_shame`
+
+It joins the raw test rows with the model's predictions and writes two lists:
+
+- **Riskiest applicant for each loan purpose**, with the reason the model probably didn't like them (borrowing 40%+ of their income, a loan bigger than their salary, an 18%+ interest rate, grade E–G, or a past default) and whether they actually defaulted.
+- **Plot twists**: the `shame_top_n` applicants the model was most sure would default, who paid it back anyway.
+
+## Run it
+
+```bash
+gcloud services enable container.googleapis.com
+gcloud container clusters create kfp-cluster --zone us-central1-a \
+  --machine-type e2-standard-4 --num-nodes 2 --disk-size 50
+gcloud container clusters get-credentials kfp-cluster --zone us-central1-a
+
+# Kubeflow Pipelines, standalone
+v=2.18.3
+kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/cluster-scoped-resources?ref=$v"
+kubectl wait --for condition=established --timeout=120s crd/applications.app.k8s.io
+kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/env/platform-agnostic?ref=$v"
+kubectl wait --for=condition=available --timeout=600s deployment --all -n kubeflow
+
+kubectl port-forward -n kubeflow svc/ml-pipeline-ui 8080:80   # UI at http://localhost:8080
 ```
 
-- **Inputs**: 
-  - `data`: The augmented dataset from `load_data`.
-- **Outputs**:
-  - `x_train_data`, `y_train_data`: Training features and labels.
-  - `x_test_data`, `y_test_data`: Testing features and labels.
+Compile and upload:
 
-### 3. `preprocess_features` Component
-
-**Purpose**: Preprocesses and scales data for model training.
-
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["pandas", "scikit-learn"])
-def preprocess_features(x_train: Input[Dataset], x_test: Input[Dataset], x_train_processed: Output[Dataset], x_test_processed: Output[Dataset]):
+```bash
+pip install kfp==2.18.3
+python model.py            # writes model_pipeline.yaml
 ```
 
-This component applies data transformations using `ColumnTransformer` and `Pipeline` from Scikit-Learn:
-- **Numerical features**: Imputation and scaling.
-- **Categorical features**: One-hot encoding.
+In the UI, upload `model_pipeline.yaml` as a pipeline and start a run with:
 
-### 4. `train_xgboost_model` Component
+- `data_url`: `https://raw.githubusercontent.com/Itsme-aniketghosh/MLOps/main/Labs/GCP_Labs/Kubernetes/Kubeflow_Labs/Lab3-Advanced_Lab/credit_risk_dataset.csv`
+- `data_size`: `0`
+- `drop_junk`: `true` for one run, `false` for another
+- `shame_top_n`: `5`
 
-**Purpose**: Trains an XGBoost model on the preprocessed data.
+Or do the same from Python with `kfp.Client(host="http://localhost:8080").run_pipeline(...)`.
 
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["pandas", "xgboost", "joblib", "loguru"])
-def train_xgboost_model(x_train: Input[Dataset], y_train: Input[Dataset], xgb_model: Output[Model]):
+## Results
+
+Both runs succeeded. The graph has 9 steps. The cloud icons mean Kubeflow reused cached results from an earlier run: when a step's code and inputs haven't changed, Kubeflow doesn't run it again. Only the daal4py steps changed, so only they and the steps after them ran.
+
+![Pipeline graph](assets/pipeline_graph.png)
+
+### Case file
+
+Click `case_file` under `data-detective` and open the Visualization tab:
+
+![Case file](assets/case_file.png)
+
+### Did dropping the junk help?
+
+Not really. From the Compare runs page:
+
+| | `drop_junk=true` | `drop_junk=false` |
+|---|---:|---:|
+| Rows sent to training | 32,341 | 32,581 |
+| AUC | 0.9477 | 0.9472 |
+| Accuracy | 93.40% | 93.62% |
+
+![Compare runs](assets/compare_runs.png)
+
+AUC went up a little when the junk was dropped, and accuracy went down a little. Both changes are tiny. 240 rows out of 32,581 aren't enough to move a gradient-boosted model, and a decision tree just lumps a 144-year-old in with the other oldest applicants. One thing that may flatter the `false` run: with the 165 clones kept, some test rows have an exact twin in the training set, which is easy accuracy. Either way, the junk rows don't hurt the score. The point of cleaning them out is that nobody should trust a dataset with 144-year-old applicants in it.
+
+### ROC curve
+
+![ROC curve](assets/roc_curve.png)
+
+### Wall of Shame
+
+Every loan purpose's riskiest applicant really did default. The model was sure about all of them, at 99.9% or higher. The plot twists are more interesting: the model gave them 79–86% and they paid it back. Four of the five had defaulted before, which is the feature the model leaned on.
+
+![Wall of Shame](assets/wall_of_shame.png)
+
+## Clean up
+
+```bash
+gcloud container clusters delete kfp-cluster --zone us-central1-a
 ```
 
-- **Inputs**: 
-  - Processed training data from `preprocess_features`.
-- **Outputs**:
-  - `xgb_model`: Trained XGBoost model.
-
-### 5. `convert_xgboost_to_daal4py` Component
-
-**Purpose**: Converts the XGBoost model to `daal4py` format, optimized for faster inference.
-
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["daal4py", "joblib", "loguru", "scikit-learn"])
-def convert_xgboost_to_daal4py(xgb_model: Input[Model], daal4py_model: Output[Model]):
-```
-
-This component:
-1. Loads the trained XGBoost model.
-2. Converts it to an optimized `daal4py` model using `daal4py` library.
-3. Saves the converted model as `daal4py_model`.
-
-### 6. `daal4py_inference` Component
-
-**Purpose**: Evaluates the `daal4py` model on test data, logging metrics like AUC and accuracy.
-
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["daal4py", "pandas", "scikit-learn"])
-def daal4py_inference(x_test: Input[Dataset], y_test: Input[Dataset], daal4py_model: Input[Model], prediction_data: Output[Dataset], report: Output[Dataset], metrics: Output[Metrics]):
-```
-
-### 7. `plot_roc_curve` Component
-
-**Purpose**: Plots the ROC curve based on model predictions.
-
-```python
-@dsl.component(
-    base_image="python:3.10",
-    packages_to_install=["numpy", "pandas", "scikit-learn"])
-def plot_roc_curve(predictions: Input[Dataset], class_metrics: Output[ClassificationMetrics]):
-```
-
-This component:
-1. Loads true labels and predicted probabilities from `daal4py_inference`.
-2. Computes false positive and true positive rates to plot the ROC curve.
-3. Logs the ROC curve using Kubeflow’s `ClassificationMetrics`.
-
-## Main Pipeline: `model_pipeline`
-
-```python
-@dsl.pipeline
-def model_pipeline(data_url: str, data_size: int):
-    load_data_op = load_data(data_url=data_url, data_size=data_size)
-    create_train_test_set_op = create_train_test_set(data=load_data_op.outputs['credit_risk_dataset'])
-    preprocess_features_op = preprocess_features(x_train=create_train_test_set_op.outputs['x_train_data'], x_test=create_train_test_set_op.outputs['x_test_data'])
-    train_xgboost_model_op = train_xgboost_model(x_train=preprocess_features_op.outputs['x_train_processed'], y_train=create_train_test_set_op.outputs['y_train_data'])
-    convert_xgboost_to_daal4py_op = convert_xgboost_to_daal4py(xgb_model=train_xgboost_model_op.outputs['xgb_model'])
-    daal4py_inference_op = daal4py_inference(x_test=preprocess_features_op.outputs['x_test_processed'], y_test=create_train_test_set_op.outputs['y_test_data'], daal4py_model=convert_xgboost_to_daal4py_op.outputs['daal4py_model'])
-    plot_roc_curve_op = plot_roc_curve(predictions=daal4py_inference_op.outputs['prediction_data'])
-```
-
-- **Input Parameters**:
-  - `data_url`: URL for the raw dataset.
-  - `data_size`: Desired size for the augmented dataset.
-
-Each component is linked sequentially, forming a pipeline where the output of one component is the input for the next.
-
-## Compiling and Running the Pipeline
-
-1. **Compile the Pipeline**:
-
-    ```python
-    if __name__ == '__main__':
-        compiler.Compiler().compile(
-            pipeline_func=model_pipeline,
-            package_path='model_pipeline.yaml')
-    ```
-
-   Run this script to generate the `model_pipeline.yaml` file.
-
-2. **Upload to Kubeflow**:
-   - Open the Kubeflow Pipelines UI.
-   - Click on “Upload pipeline” and select `model_pipeline.yaml`.
-   - Upload the input data into a bucket and make it publicly accessible. Use this url as input to the model.
-   - Provide the `data_url` and `data_size` as arguments when running the pipeline.
-
+Or delete the whole project.

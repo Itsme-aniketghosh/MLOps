@@ -1,6 +1,15 @@
 from kfp import dsl
 from kfp import compiler
-from kfp.dsl import (Input, Output, Dataset, Model, Metrics, ClassificationMetrics)
+from kfp.dsl import (Input, Output, Dataset, Model, Metrics, ClassificationMetrics, Markdown)
+
+INTENT = {
+    "VENTURE": "to start a business",
+    "EDUCATION": "for an education",
+    "PERSONAL": "for 'personal reasons'",
+    "MEDICAL": "for medical bills",
+    "HOMEIMPROVEMENT": "to fix up the house",
+    "DEBTCONSOLIDATION": "to pay off debt with more debt",
+}
 
 @dsl.component(
         base_image="python:3.10",
@@ -115,6 +124,77 @@ def load_data(
         data.reset_index(drop = True)
 
     data.to_csv(credit_risk_dataset.path, index = None)
+
+@dsl.component(
+        base_image="python:3.10",
+        packages_to_install=["pandas", "loguru"])
+def data_detective(
+    raw_data: Input[Dataset],
+    drop_junk: bool,
+    intents: dict,
+    clean_data: Output[Dataset],
+    case_file: Output[Markdown],
+    detective_metrics: Output[Metrics]):
+
+    '''
+    Catches impossible applicants before they reach the model, roasts them
+    in a Markdown case file, and drops them when drop_junk is True.
+    '''
+
+    import pandas as pd
+    from loguru import logger
+
+    data = pd.read_csv(raw_data.path)
+
+    too_old = data.person_age > 100
+    worked_before_born = data.person_emp_length > data.person_age - 14
+    bad_math = (data.loan_amnt / data.person_income - data.loan_percent_income).abs() > 0.05
+    clones = data.duplicated()
+    junk = too_old | worked_before_born | bad_math | clones
+    # odd but possible, so roasted and kept
+    rich = (data.person_income >= 1_000_000) & ~junk
+
+    def wants(r):
+        return f"earns ${r.person_income:,.0f}, wants ${r.loan_amnt:,.0f} {intents.get(r.loan_intent, r.loan_intent)}"
+
+    lines = ["# Case file: impossible applicants", "",
+             f"Inspected {len(data):,} rows and flagged {junk.sum():,} ({junk.mean():.2%}).", "",
+             f"## Older than 100 ({too_old.sum()})"]
+    for _, r in data[too_old].iterrows():
+        joke = "At that income, you are the bank." if r.person_income >= 1_000_000 else "Never too late, apparently."
+        lines.append(f"- Age {r.person_age}, {wants(r)}. {joke}")
+
+    lines += ["", f"## Worked longer than they've been alive ({worked_before_born.sum()})"]
+    for _, r in data[worked_before_born].iterrows():
+        lines.append(f"- Age {r.person_age} with {r.person_emp_length:.0f} years of work experience. "
+                     f"Started working {r.person_emp_length - r.person_age:.0f} years before being born.")
+
+    lines += ["", f"## The math doesn't add up ({bad_math.sum()})",
+              "loan_amnt / person_income doesn't match their own loan_percent_income. Even the spreadsheet is lying."]
+    for _, r in data[bad_math].head(3).iterrows():
+        lines.append(f"- ${r.loan_amnt:,.0f} / ${r.person_income:,.0f} = {r.loan_amnt / r.person_income:.2f}, "
+                     f"but the row says {r.loan_percent_income:.2f}.")
+
+    lines += ["", f"## Clones ({clones.sum()})",
+              f"{clones.sum()} rows are exact copies of another applicant. Copy-paste is not a credit history, "
+              "and duplicates can land in both the train and test sets."]
+
+    lines += ["", f"## Suspicious but legal ({rich.sum()}, kept)"]
+    for _, r in data[rich].iterrows():
+        lines.append(f"- Age {r.person_age}, {wants(r)}. Kept, but we have questions.")
+
+    if drop_junk:
+        data = data[~junk]
+    lines += ["", f"**{'Dropped' if drop_junk else 'Kept (drop_junk is off)'}: {junk.sum():,} rows. "
+              f"{len(data):,} rows go on to training.**"]
+    logger.info("Flagged {} of {} rows, drop_junk={}", junk.sum(), len(junk), drop_junk)
+
+    data.to_csv(clean_data.path, index = False)
+    with open(case_file.path, "w") as f:
+        f.write("\n".join(lines))
+    detective_metrics.log_metric("rows_inspected", len(junk))
+    detective_metrics.log_metric("rows_flagged", int(junk.sum()))
+    detective_metrics.log_metric("rows_to_training", len(data))
 
 @dsl.component(
         base_image="python:3.10",
@@ -305,7 +385,8 @@ def train_xgboost_model(
 
 @dsl.component(
         base_image="python:3.10",
-        packages_to_install=["daal4py", "joblib", "loguru","scikit-learn","packaging","xgboost"])
+        # daal4py now ships inside scikit-learn-intelex; the standalone package stopped at 2024.7
+        packages_to_install=["scikit-learn-intelex", "joblib", "loguru", "xgboost"])
 def convert_xgboost_to_daal4py(
     xgb_model: Input[Model],
     daal4py_model: Output[Model]):
@@ -332,7 +413,8 @@ def convert_xgboost_to_daal4py(
         clf = joblib.load(file_reader)
 
     logger.info("Converting XGBoost model to Daal4py...")
-    daal_model = d4p.get_gbt_model_from_xgboost(clf)
+    # get_gbt_model_from_xgboost was removed from daal4py; convert_model replaces it
+    daal_model = d4p.mb.convert_model(clf)
     logger.info("Done!")
 
     with open(daal4py_model.path, "wb") as file_writer:
@@ -340,8 +422,7 @@ def convert_xgboost_to_daal4py(
 
 @dsl.component(
         base_image="python:3.10",
-        packages_to_install=["daal4py", "pandas", "scikit-learn",
-                             "scikit-learn-intelex", "joblib","packaging"])
+        packages_to_install=["scikit-learn-intelex", "pandas", "joblib", "xgboost"])
 def daal4py_inference(
     x_test: Input[Dataset],
     y_test: Input[Dataset],
@@ -374,7 +455,6 @@ def daal4py_inference(
         scalar classification metrics containing the model's AUC and accuracy
     '''
 
-    import daal4py as d4p
     import joblib
     import pandas as pd
 
@@ -388,13 +468,9 @@ def daal4py_inference(
     with open(daal4py_model.path, "rb") as file_reader:
         daal_model = joblib.load(file_reader)
 
-    daal_prediction = d4p.gbt_classification_prediction(
-            nClasses = 2,
-            resultsToEvaluate = "computeClassLabels|computeClassProbabilities"
-        ).compute(X_test, daal_model)
-
-    y_pred = daal_prediction.prediction
-    y_prob = daal_prediction.probabilities[:,1]
+    # the converted GBTDAALModel predicts directly
+    y_prob = daal_model.predict_proba(X_test)[:, 1]
+    y_pred = daal_model.predict(X_test).astype(int)
 
     results = classification_report(
         y_test, y_pred,
@@ -454,17 +530,79 @@ def plot_roc_curve(
 
     class_metrics.log_roc_curve(fpr, tpr, thresholds)
 
+@dsl.component(
+        base_image="python:3.10",
+        packages_to_install=["pandas"])
+def wall_of_shame(
+    x_test: Input[Dataset],
+    predictions: Input[Dataset],
+    top_n: int,
+    intents: dict,
+    wall: Output[Markdown]):
+
+    '''
+    Roasts the riskiest test-set applicant for each loan purpose, using their
+    real numbers, then lists the top_n applicants the model was most sure would
+    default who paid it back anyway.
+    '''
+
+    import pandas as pd
+
+    # same row order: preprocessing and inference keep x_test's order
+    X = pd.read_csv(x_test.path).reset_index(drop = True)
+    preds = pd.read_csv(predictions.path)
+    X["risk"] = preds["y_prob"].values
+    X["defaulted"] = preds["y_test"].values
+
+    def roast(r):
+        roasts = []
+        if r.loan_percent_income >= 0.4:
+            roasts.append(f"Borrowing {r.loan_percent_income:.0%} of their annual income.")
+        if r.loan_amnt > r.person_income:
+            roasts.append("Asking for more than they earn in a year.")
+        if r.loan_int_rate >= 18:
+            roasts.append(f"At {r.loan_int_rate:.1f}% interest, even a loan shark would wince.")
+        if r.loan_grade in ("E", "F", "G"):
+            roasts.append(f"Loan grade {r.loan_grade}. The alphabet is running out of patience.")
+        if r.cb_person_default_on_file == "Y":
+            roasts.append("Has defaulted before and came back for more.")
+        if not roasts:
+            roasts.append("Nothing obviously wrong. The model just has a bad feeling.")
+        verdict = "The model was right: they defaulted." if r.defaulted == 1 else "Plot twist: they paid it back."
+        return [f"### {r.risk:.2%} chance of default",
+                f"Age {r.person_age:.0f}, earns ${r.person_income:,.0f}, wants ${r.loan_amnt:,.0f} "
+                f"{intents.get(r.loan_intent, r.loan_intent)}.", ""] + [f"- {x}" for x in roasts] + [f"- **{verdict}**", ""]
+
+    lines = ["# Wall of Shame", "", "## Riskiest applicant for each loan purpose", ""]
+    for _, r in X.sort_values("risk", ascending = False).drop_duplicates("loan_intent").iterrows():
+        lines += roast(r)
+    lines += ["## Plot twists",
+              f"The {top_n} applicants the model was most sure would default, who paid it back anyway.", ""]
+    for _, r in X[X.defaulted == 0].nlargest(top_n, "risk").iterrows():
+        lines += roast(r)
+
+    with open(wall.path, "w") as f:
+        f.write("\n".join(lines))
+
 @dsl.pipeline
 def model_pipeline(
     data_url: str,
-    data_size: int):
+    data_size: int = 0,
+    drop_junk: bool = True,
+    shame_top_n: int = 5):
 
     load_data_op = load_data(
         data_url = data_url, data_size = data_size
     )
 
+    data_detective_op = data_detective(
+        raw_data = load_data_op.outputs['credit_risk_dataset'],
+        drop_junk = drop_junk,
+        intents = INTENT
+    )
+
     create_train_test_set_op = create_train_test_set(
-        data = load_data_op.outputs['credit_risk_dataset']
+        data = data_detective_op.outputs['clean_data']
     )
 
     preprocess_features_op = preprocess_features(
@@ -489,6 +627,13 @@ def model_pipeline(
 
     plot_roc_curve_op = plot_roc_curve(
         predictions = daal4py_inference_op.outputs['prediction_data']
+    )
+
+    wall_of_shame_op = wall_of_shame(
+        x_test = create_train_test_set_op.outputs['x_test_data'],
+        predictions = daal4py_inference_op.outputs['prediction_data'],
+        top_n = shame_top_n,
+        intents = INTENT
     )
 
 if __name__ == '__main__':

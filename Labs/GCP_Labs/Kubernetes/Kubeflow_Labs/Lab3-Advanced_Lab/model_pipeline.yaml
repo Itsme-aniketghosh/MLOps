@@ -1,11 +1,10 @@
 # PIPELINE DEFINITION
 # Name: model-pipeline
 # Inputs:
-#    data_size: int
+#    data_size: int [Default: 0.0]
 #    data_url: str
-# Outputs:
-#    daal4py-inference-metrics: system.Metrics
-#    plot-roc-curve-class_metrics: system.ClassificationMetrics
+#    drop_junk: bool [Default: True]
+#    shame_top_n: int [Default: 5.0]
 components:
   comp-convert-xgboost-to-daal4py:
     executorLabel: exec-convert-xgboost-to-daal4py
@@ -77,6 +76,33 @@ components:
           artifactType:
             schemaTitle: system.Dataset
             schemaVersion: 0.0.1
+  comp-data-detective:
+    executorLabel: exec-data-detective
+    inputDefinitions:
+      artifacts:
+        raw_data:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+      parameters:
+        drop_junk:
+          parameterType: BOOLEAN
+        intents:
+          parameterType: STRUCT
+    outputDefinitions:
+      artifacts:
+        case_file:
+          artifactType:
+            schemaTitle: system.Markdown
+            schemaVersion: 0.0.1
+        clean_data:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+        detective_metrics:
+          artifactType:
+            schemaTitle: system.Metrics
+            schemaVersion: 0.0.1
   comp-load-data:
     executorLabel: exec-load-data
     inputDefinitions:
@@ -145,6 +171,29 @@ components:
           artifactType:
             schemaTitle: system.Model
             schemaVersion: 0.0.1
+  comp-wall-of-shame:
+    executorLabel: exec-wall-of-shame
+    inputDefinitions:
+      artifacts:
+        predictions:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+        x_test:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+      parameters:
+        intents:
+          parameterType: STRUCT
+        top_n:
+          parameterType: NUMBER_INTEGER
+    outputDefinitions:
+      artifacts:
+        wall:
+          artifactType:
+            schemaTitle: system.Markdown
+            schemaVersion: 0.0.1
 deploymentSpec:
   executors:
     exec-convert-xgboost-to-daal4py:
@@ -159,10 +208,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'daal4py' 'joblib'\
-          \ 'loguru' 'scikit-learn' 'packaging' 'xgboost' && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'scikit-learn-intelex'\
+          \ 'joblib' 'loguru' 'xgboost'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -182,10 +231,11 @@ deploymentSpec:
           \        inference-optimized daal4py classifier\n    '''\n\n    import daal4py\
           \ as d4p\n    import joblib\n    from loguru import logger\n\n    with open(xgb_model.path,\
           \ \"rb\") as file_reader:\n        clf = joblib.load(file_reader)\n\n  \
-          \  logger.info(\"Converting XGBoost model to Daal4py...\")\n    daal_model\
-          \ = d4p.get_gbt_model_from_xgboost(clf)\n    logger.info(\"Done!\")\n\n\
-          \    with open(daal4py_model.path, \"wb\") as file_writer:\n        joblib.dump(daal_model,\
-          \ file_writer)\n\n"
+          \  logger.info(\"Converting XGBoost model to Daal4py...\")\n    # get_gbt_model_from_xgboost\
+          \ was removed from daal4py; convert_model replaces it\n    daal_model =\
+          \ d4p.mb.convert_model(clf)\n    logger.info(\"Done!\")\n\n    with open(daal4py_model.path,\
+          \ \"wb\") as file_writer:\n        joblib.dump(daal_model, file_writer)\n\
+          \n"
         image: python:3.10
     exec-create-train-test-set:
       container:
@@ -199,10 +249,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'pandas' 'scikit-learn'\
-          \ 'loguru' && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'scikit-learn'\
+          \ 'loguru'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -251,11 +301,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'daal4py' 'pandas'\
-          \ 'scikit-learn' 'scikit-learn-intelex' 'joblib' 'packaging' && \"$0\" \"\
-          $@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'scikit-learn-intelex'\
+          \ 'pandas' 'joblib' 'xgboost'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -279,16 +328,15 @@ deploymentSpec:
           \ : Dataset\n        dataset containing true test labels and predicted probabilities\n\
           \    report : Dataset\n        summary of the precision, recall, F1 score\
           \ for each class\n    metrics : Metrics\n        scalar classification metrics\
-          \ containing the model's AUC and accuracy\n    '''\n\n    import daal4py\
-          \ as d4p\n    import joblib\n    import pandas as pd\n\n    from sklearnex\
-          \ import patch_sklearn\n    patch_sklearn()\n    from sklearn.metrics import\
-          \ roc_auc_score, accuracy_score, classification_report\n\n    X_test = pd.read_csv(x_test.path,\
-          \ header = None)\n    y_test = pd.read_csv(y_test.path, header = None)\n\
-          \n    with open(daal4py_model.path, \"rb\") as file_reader:\n        daal_model\
-          \ = joblib.load(file_reader)\n\n    daal_prediction = d4p.gbt_classification_prediction(\n\
-          \            nClasses = 2,\n            resultsToEvaluate = \"computeClassLabels|computeClassProbabilities\"\
-          \n        ).compute(X_test, daal_model)\n\n    y_pred = daal_prediction.prediction\n\
-          \    y_prob = daal_prediction.probabilities[:,1]\n\n    results = classification_report(\n\
+          \ containing the model's AUC and accuracy\n    '''\n\n    import joblib\n\
+          \    import pandas as pd\n\n    from sklearnex import patch_sklearn\n  \
+          \  patch_sklearn()\n    from sklearn.metrics import roc_auc_score, accuracy_score,\
+          \ classification_report\n\n    X_test = pd.read_csv(x_test.path, header\
+          \ = None)\n    y_test = pd.read_csv(y_test.path, header = None)\n\n    with\
+          \ open(daal4py_model.path, \"rb\") as file_reader:\n        daal_model =\
+          \ joblib.load(file_reader)\n\n    # the converted GBTDAALModel predicts\
+          \ directly\n    y_prob = daal_model.predict_proba(X_test)[:, 1]\n    y_pred\
+          \ = daal_model.predict(X_test).astype(int)\n\n    results = classification_report(\n\
           \        y_test, y_pred,\n        target_names = [\"Non-Default\", \"Default\"\
           ],\n        output_dict = True\n    )\n    results = pd.DataFrame(results).transpose()\n\
           \    results.to_csv(report.path)\n\n    auc = roc_auc_score(y_test, y_prob)\n\
@@ -297,6 +345,79 @@ deploymentSpec:
           \ = pd.DataFrame({'y_test': y_test.values.flatten(),\n                 \
           \               'y_prob': y_prob})\n    predictions.to_csv(prediction_data.path,\
           \ index = False)\n\n"
+        image: python:3.10
+    exec-data-detective:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - data_detective
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'loguru'\
+          \  &&  python3 -m pip install --quiet --no-warn-script-location 'kfp==2.18.3'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef data_detective(\n    raw_data: Input[Dataset],\n    drop_junk:\
+          \ bool,\n    intents: dict,\n    clean_data: Output[Dataset],\n    case_file:\
+          \ Output[Markdown],\n    detective_metrics: Output[Metrics]):\n\n    '''\n\
+          \    Catches impossible applicants before they reach the model, roasts them\n\
+          \    in a Markdown case file, and drops them when drop_junk is True.\n \
+          \   '''\n\n    import pandas as pd\n    from loguru import logger\n\n  \
+          \  data = pd.read_csv(raw_data.path)\n\n    too_old = data.person_age >\
+          \ 100\n    worked_before_born = data.person_emp_length > data.person_age\
+          \ - 14\n    bad_math = (data.loan_amnt / data.person_income - data.loan_percent_income).abs()\
+          \ > 0.05\n    clones = data.duplicated()\n    junk = too_old | worked_before_born\
+          \ | bad_math | clones\n    # odd but possible, so roasted and kept\n   \
+          \ rich = (data.person_income >= 1_000_000) & ~junk\n\n    def wants(r):\n\
+          \        return f\"earns ${r.person_income:,.0f}, wants ${r.loan_amnt:,.0f}\
+          \ {intents.get(r.loan_intent, r.loan_intent)}\"\n\n    lines = [\"# Case\
+          \ file: impossible applicants\", \"\",\n             f\"Inspected {len(data):,}\
+          \ rows and flagged {junk.sum():,} ({junk.mean():.2%}).\", \"\",\n      \
+          \       f\"## Older than 100 ({too_old.sum()})\"]\n    for _, r in data[too_old].iterrows():\n\
+          \        joke = \"At that income, you are the bank.\" if r.person_income\
+          \ >= 1_000_000 else \"Never too late, apparently.\"\n        lines.append(f\"\
+          - Age {r.person_age}, {wants(r)}. {joke}\")\n\n    lines += [\"\", f\"##\
+          \ Worked longer than they've been alive ({worked_before_born.sum()})\"]\n\
+          \    for _, r in data[worked_before_born].iterrows():\n        lines.append(f\"\
+          - Age {r.person_age} with {r.person_emp_length:.0f} years of work experience.\
+          \ \"\n                     f\"Started working {r.person_emp_length - r.person_age:.0f}\
+          \ years before being born.\")\n\n    lines += [\"\", f\"## The math doesn't\
+          \ add up ({bad_math.sum()})\",\n              \"loan_amnt / person_income\
+          \ doesn't match their own loan_percent_income. Even the spreadsheet is lying.\"\
+          ]\n    for _, r in data[bad_math].head(3).iterrows():\n        lines.append(f\"\
+          - ${r.loan_amnt:,.0f} / ${r.person_income:,.0f} = {r.loan_amnt / r.person_income:.2f},\
+          \ \"\n                     f\"but the row says {r.loan_percent_income:.2f}.\"\
+          )\n\n    lines += [\"\", f\"## Clones ({clones.sum()})\",\n            \
+          \  f\"{clones.sum()} rows are exact copies of another applicant. Copy-paste\
+          \ is not a credit history, \"\n              \"and duplicates can land in\
+          \ both the train and test sets.\"]\n\n    lines += [\"\", f\"## Suspicious\
+          \ but legal ({rich.sum()}, kept)\"]\n    for _, r in data[rich].iterrows():\n\
+          \        lines.append(f\"- Age {r.person_age}, {wants(r)}. Kept, but we\
+          \ have questions.\")\n\n    if drop_junk:\n        data = data[~junk]\n\
+          \    lines += [\"\", f\"**{'Dropped' if drop_junk else 'Kept (drop_junk\
+          \ is off)'}: {junk.sum():,} rows. \"\n              f\"{len(data):,} rows\
+          \ go on to training.**\"]\n    logger.info(\"Flagged {} of {} rows, drop_junk={}\"\
+          , junk.sum(), len(junk), drop_junk)\n\n    data.to_csv(clean_data.path,\
+          \ index = False)\n    with open(case_file.path, \"w\") as f:\n        f.write(\"\
+          \\n\".join(lines))\n    detective_metrics.log_metric(\"rows_inspected\"\
+          , len(junk))\n    detective_metrics.log_metric(\"rows_flagged\", int(junk.sum()))\n\
+          \    detective_metrics.log_metric(\"rows_to_training\", len(data))\n\n"
         image: python:3.10
     exec-load-data:
       container:
@@ -310,10 +431,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'numpy' 'pandas'\
-          \ 'loguru' && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'numpy' 'pandas'\
+          \ 'loguru'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -390,10 +511,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'numpy' 'pandas'\
-          \ 'scikit-learn' 'scikit-learn-intelex' && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'numpy' 'pandas'\
+          \ 'scikit-learn' 'scikit-learn-intelex'  &&  python3 -m pip install --quiet\
+          \ --no-warn-script-location 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5;\
+          \ python_version<\"3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -431,10 +552,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'pandas' 'scikit-learn'\
-          \ && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'scikit-learn'\
+          \  &&  python3 -m pip install --quiet --no-warn-script-location 'kfp==2.18.3'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -491,10 +612,10 @@ deploymentSpec:
         - -c
         - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
           \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
-          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
-          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"'  &&\
-          \  python3 -m pip install --quiet --no-warn-script-location 'pandas' 'xgboost'\
-          \ 'joblib' 'loguru' && \"$0\" \"$@\"\n"
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas' 'xgboost'\
+          \ 'joblib' 'loguru'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.18.3' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
         - sh
         - -ec
         - 'program_path=$(mktemp -d)
@@ -526,20 +647,71 @@ deploymentSpec:
           \ = 500)\n\n    with open(xgb_model.path, \"wb\") as file_writer:\n    \
           \    joblib.dump(clf, file_writer)\n\n"
         image: python:3.10
+    exec-wall-of-shame:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - wall_of_shame
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'pandas'  &&\
+          \  python3 -m pip install --quiet --no-warn-script-location 'kfp==2.18.3'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef wall_of_shame(\n    x_test: Input[Dataset],\n    predictions:\
+          \ Input[Dataset],\n    top_n: int,\n    intents: dict,\n    wall: Output[Markdown]):\n\
+          \n    '''\n    Roasts the riskiest test-set applicant for each loan purpose,\
+          \ using their\n    real numbers, then lists the top_n applicants the model\
+          \ was most sure would\n    default who paid it back anyway.\n    '''\n\n\
+          \    import pandas as pd\n\n    # same row order: preprocessing and inference\
+          \ keep x_test's order\n    X = pd.read_csv(x_test.path).reset_index(drop\
+          \ = True)\n    preds = pd.read_csv(predictions.path)\n    X[\"risk\"] =\
+          \ preds[\"y_prob\"].values\n    X[\"defaulted\"] = preds[\"y_test\"].values\n\
+          \n    def roast(r):\n        roasts = []\n        if r.loan_percent_income\
+          \ >= 0.4:\n            roasts.append(f\"Borrowing {r.loan_percent_income:.0%}\
+          \ of their annual income.\")\n        if r.loan_amnt > r.person_income:\n\
+          \            roasts.append(\"Asking for more than they earn in a year.\"\
+          )\n        if r.loan_int_rate >= 18:\n            roasts.append(f\"At {r.loan_int_rate:.1f}%\
+          \ interest, even a loan shark would wince.\")\n        if r.loan_grade in\
+          \ (\"E\", \"F\", \"G\"):\n            roasts.append(f\"Loan grade {r.loan_grade}.\
+          \ The alphabet is running out of patience.\")\n        if r.cb_person_default_on_file\
+          \ == \"Y\":\n            roasts.append(\"Has defaulted before and came back\
+          \ for more.\")\n        if not roasts:\n            roasts.append(\"Nothing\
+          \ obviously wrong. The model just has a bad feeling.\")\n        verdict\
+          \ = \"The model was right: they defaulted.\" if r.defaulted == 1 else \"\
+          Plot twist: they paid it back.\"\n        return [f\"### {r.risk:.2%} chance\
+          \ of default\",\n                f\"Age {r.person_age:.0f}, earns ${r.person_income:,.0f},\
+          \ wants ${r.loan_amnt:,.0f} \"\n                f\"{intents.get(r.loan_intent,\
+          \ r.loan_intent)}.\", \"\"] + [f\"- {x}\" for x in roasts] + [f\"- **{verdict}**\"\
+          , \"\"]\n\n    lines = [\"# Wall of Shame\", \"\", \"## Riskiest applicant\
+          \ for each loan purpose\", \"\"]\n    for _, r in X.sort_values(\"risk\"\
+          , ascending = False).drop_duplicates(\"loan_intent\").iterrows():\n    \
+          \    lines += roast(r)\n    lines += [\"## Plot twists\",\n            \
+          \  f\"The {top_n} applicants the model was most sure would default, who\
+          \ paid it back anyway.\", \"\"]\n    for _, r in X[X.defaulted == 0].nlargest(top_n,\
+          \ \"risk\").iterrows():\n        lines += roast(r)\n\n    with open(wall.path,\
+          \ \"w\") as f:\n        f.write(\"\\n\".join(lines))\n\n"
+        image: python:3.10
 pipelineInfo:
   name: model-pipeline
 root:
   dag:
-    outputs:
-      artifacts:
-        daal4py-inference-metrics:
-          artifactSelectors:
-          - outputArtifactKey: metrics
-            producerSubtask: daal4py-inference
-        plot-roc-curve-class_metrics:
-          artifactSelectors:
-          - outputArtifactKey: class_metrics
-            producerSubtask: plot-roc-curve
     tasks:
       convert-xgboost-to-daal4py:
         cachingOptions:
@@ -562,13 +734,13 @@ root:
         componentRef:
           name: comp-create-train-test-set
         dependentTasks:
-        - load-data
+        - data-detective
         inputs:
           artifacts:
             data:
               taskOutputArtifact:
-                outputArtifactKey: credit_risk_dataset
-                producerTask: load-data
+                outputArtifactKey: clean_data
+                producerTask: data-detective
         taskInfo:
           name: create-train-test-set
       daal4py-inference:
@@ -596,6 +768,33 @@ root:
                 producerTask: create-train-test-set
         taskInfo:
           name: daal4py-inference
+      data-detective:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-data-detective
+        dependentTasks:
+        - load-data
+        inputs:
+          artifacts:
+            raw_data:
+              taskOutputArtifact:
+                outputArtifactKey: credit_risk_dataset
+                producerTask: load-data
+          parameters:
+            drop_junk:
+              componentInputParameter: drop_junk
+            intents:
+              runtimeValue:
+                constant:
+                  DEBTCONSOLIDATION: to pay off debt with more debt
+                  EDUCATION: for an education
+                  HOMEIMPROVEMENT: to fix up the house
+                  MEDICAL: for medical bills
+                  PERSONAL: for 'personal reasons'
+                  VENTURE: to start a business
+        taskInfo:
+          name: data-detective
       load-data:
         cachingOptions:
           enableCache: true
@@ -663,21 +862,53 @@ root:
                 producerTask: create-train-test-set
         taskInfo:
           name: train-xgboost-model
+      wall-of-shame:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-wall-of-shame
+        dependentTasks:
+        - create-train-test-set
+        - daal4py-inference
+        inputs:
+          artifacts:
+            predictions:
+              taskOutputArtifact:
+                outputArtifactKey: prediction_data
+                producerTask: daal4py-inference
+            x_test:
+              taskOutputArtifact:
+                outputArtifactKey: x_test_data
+                producerTask: create-train-test-set
+          parameters:
+            intents:
+              runtimeValue:
+                constant:
+                  DEBTCONSOLIDATION: to pay off debt with more debt
+                  EDUCATION: for an education
+                  HOMEIMPROVEMENT: to fix up the house
+                  MEDICAL: for medical bills
+                  PERSONAL: for 'personal reasons'
+                  VENTURE: to start a business
+            top_n:
+              componentInputParameter: shame_top_n
+        taskInfo:
+          name: wall-of-shame
   inputDefinitions:
     parameters:
       data_size:
+        defaultValue: 0.0
+        isOptional: true
         parameterType: NUMBER_INTEGER
       data_url:
         parameterType: STRING
-  outputDefinitions:
-    artifacts:
-      daal4py-inference-metrics:
-        artifactType:
-          schemaTitle: system.Metrics
-          schemaVersion: 0.0.1
-      plot-roc-curve-class_metrics:
-        artifactType:
-          schemaTitle: system.ClassificationMetrics
-          schemaVersion: 0.0.1
+      drop_junk:
+        defaultValue: true
+        isOptional: true
+        parameterType: BOOLEAN
+      shame_top_n:
+        defaultValue: 5.0
+        isOptional: true
+        parameterType: NUMBER_INTEGER
 schemaVersion: 2.1.0
-sdkVersion: kfp-2.9.0
+sdkVersion: kfp-2.18.3
